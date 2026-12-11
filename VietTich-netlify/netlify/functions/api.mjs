@@ -160,10 +160,47 @@ async function serveUpload(path) {
   return new Response(r.data, { headers: { 'content-type': (r.metadata && r.metadata.type) || 'application/octet-stream', 'cache-control': 'public, max-age=31536000, immutable', 'x-content-type-options': 'nosniff' } });
 }
 
+/* Cầu nối tới dịch vụ bản đồ miễn phí (Nominatim / Photon / Overpass): gọi từ máy chủ Netlify thay vì từ trình duyệt,
+   vì nhiều mạng (nhất là tại Việt Nam) gọi thẳng các dịch vụ này bị chậm hoặc bị chặn. Chỉ tới đúng 3 địa chỉ cố định. */
+const PX_UA = 'VietTich/4.0 (website lich su Viet Nam; Netlify)';
+const PX_OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+async function pxFetch(u, init) {
+  const r = await fetch(u, { ...init, signal: AbortSignal.timeout(9000) });
+  return { r, t: await r.text() };
+}
+async function proxy(name, req, url, m) {
+  const J = (t, cache) => new Response(t, { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': cache || 'no-store' } });
+  try {
+    if ((name === 'nominatim' || name === 'photon') && m === 'GET') {
+      const q = url.searchParams.get('q');
+      if (!q || q.length > 200 || url.search.length > 1500) return json({ error: 'Từ khóa không hợp lệ.' }, 400);
+      const target = name === 'nominatim' ? 'https://nominatim.openstreetmap.org/search' : 'https://photon.komoot.io/api/';
+      const { r, t } = await pxFetch(target + url.search, { headers: { 'user-agent': PX_UA, 'accept-language': 'vi' } });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return J(t, 'public, max-age=3600');
+    }
+    if (name === 'overpass' && m === 'POST') {
+      const data = await req.text();
+      if (data.length > 200000 || !data.startsWith('data=') || !data.includes('out%3Ajson')) return json({ error: 'Yêu cầu không hợp lệ.' }, 400);
+      const t = await Promise.any(PX_OVERPASS.map(async h => {
+        const { r, t } = await pxFetch(h, { method: 'POST', body: data, headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': PX_UA } });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return t;
+      }));
+      return J(t);
+    }
+    return json({ error: 'Không tìm thấy.' }, 404);
+  } catch (e) {
+    const er = (e && e.errors && e.errors[0]) || e;
+    return json({ error: 'Dịch vụ bản đồ không phản hồi: ' + String((er && er.message) || er).slice(0, 100) }, 502);
+  }
+}
+
 async function handle(req, ctx) {
   const url = new URL(req.url), m = req.method, path = url.pathname;
   if (path.startsWith('/uploads/')) return serveUpload(path);
   const p = path.replace(/^\/api/, '').replace(/\/+$/, '') || '/';
+  if (p.startsWith('/px/')) return proxy(p.slice(4), req, url, m);   // trước khi đọc body
   const body = ['POST', 'PUT', 'DELETE'].includes(m) ? await req.json().catch(() => ({})) : {};
   const admin = isAdmin(req), seg = p.split('/').filter(Boolean), res = seg[0], id = seg[1] && decodeURIComponent(seg[1]);
   const deny = () => json({ error: 'Cần đăng nhập quản trị viên.' }, 401);

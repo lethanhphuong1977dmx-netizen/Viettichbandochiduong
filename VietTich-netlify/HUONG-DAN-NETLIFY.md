@@ -53,3 +53,11 @@ Giao diện tự thích ứng: laptop/máy tính (menu ngang, bản đồ bên p
 
 ## Chạy thử trên máy (tùy chọn)
 `npm install -g netlify-cli`, rồi trong thư mục này chạy `netlify dev` (mở http://localhost:8888).
+
+## Bảng xếp hạng người chơi
+
+- Người chơi phải nhập tên (2–20 ký tự) trước khi chơi; tên được nhớ trong trình duyệt và có thể đổi ở trang *Góc học tập*.
+- Điểm xếp hạng = tổng điểm cao nhất của 6 cấp (tối đa 180). Bằng điểm thì ai nhiều thẻ hơn, rồi ai đạt trước đứng trên.
+- Máy chủ tự chấm từng câu và chỉ nhận điểm qua "phiếu lượt chơi" có chữ ký, nên không thể gửi điểm giả trực tiếp.
+- Quản trị viên vào *Quản trị → Bảng xếp hạng* để xóa tên không phù hợp hoặc xóa toàn bộ bảng.
+- Bảng chỉ hoạt động khi Netlify Functions chạy (không áp dụng khi chỉ xem tĩnh).

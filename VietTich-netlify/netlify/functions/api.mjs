@@ -19,7 +19,8 @@ const DEF = {
     about_data: 'Hồ sơ nhân vật lấy từ file dữ liệu do nhóm biên soạn cung cấp; trạng thái “Đã xác minh / Chưa xác minh” theo cột kiểm tra của file. Quê quán và nhóm vai trò được hệ thống trích tự động để lọc, chỉ dùng để lọc.'
   },
   game: {
-    title: 'Người yêu sử',
+    title: 'Người yêu Sử',
+    random: 'on',
     levels: [['Khởi đầu', 'Dễ'], ['Nhận biết', 'Dễ'], ['Khám phá', 'Trung bình'], ['Tìm hiểu', 'Trung bình'], ['Chinh phục', 'Khó'], ['Bậc thầy', 'Khó']].map(([name, diff]) => ({ name, diff })),
     cards: ['Lê Lợi', 'Quang Trung', 'Nguyễn Đình Chiểu', 'Nguyễn Thị Định', 'Phan Châu Trinh', 'Đặng Thị Rành'].map(street => ({ street, title: '', image: '' }))
   }
@@ -196,6 +197,55 @@ async function proxy(name, req, url, m) {
   }
 }
 
+/* ---- Bảng xếp hạng người chơi ----
+   Mỗi người chơi: { n: tên, b: [điểm cao nhất 6 cấp], p: [đã qua cấp 0/1 x6], ts: lúc điểm tăng gần nhất, c: lúc tạo }.
+   Điểm xếp hạng = tổng điểm cao nhất của 6 cấp (tối đa 180). Hòa điểm: nhiều thẻ hơn, rồi ai đạt trước.
+   Điểm chỉ được ghi nhận qua "phiếu lượt chơi" do máy chủ ký (máy chủ tự chấm từng câu), không nhận điểm do trình duyệt tự khai. */
+const LB_SHARDS = 16, LB_SHARD_MAX = 150, LB_RUN_MS = 2 * 3600e3;   // chia 16 phần để nhiều người ghi cùng lúc không tranh nhau
+const validPid = s => typeof s === 'string' && /^[A-Za-z0-9_-]{16,40}$/.test(s);
+const cleanName = s => String(s || '').normalize('NFC').replace(/<[^>]*>/g, '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060\ufeff<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 20);
+const nameBad = n => n.length < 2 ? 'Tên cần từ 2 đến 20 ký tự.' : (/@|https?:|www\.|\.(com|vn|net|org)\b|\d{7,}/i.test(n) ? 'Tên không được chứa liên kết, email hoặc số điện thoại.' : '');
+const lbTotal = p => (p.b || []).reduce((a, x) => a + (x || 0), 0);
+const lbCards = p => (p.p || []).filter(Boolean).length;
+const lbSorted = d => Object.entries(d.players).map(([id, p]) => ({ id, ...p, s: lbTotal(p), k: lbCards(p) })).sort((a, b) => b.s - a.s || b.k - a.k || (a.ts || 0) - (b.ts || 0));
+const lbPrune = d => {
+  const ids = Object.keys(d.players); if (ids.length <= LB_SHARD_MAX) return;
+  ids.map(i => [i, d.players[i]]).sort((a, b) => lbTotal(a[1]) - lbTotal(b[1]) || (a[1].ts || 0) - (b[1].ts || 0))
+    .slice(0, ids.length - LB_SHARD_MAX).forEach(([i]) => delete d.players[i]);
+};
+const lbKey = pid => 'lb-' + (crypto.createHash('md5').update(String(pid)).digest()[0] % LB_SHARDS);
+async function lbAll() {   // gộp 16 phần thành một bảng
+  const parts = await Promise.all(Array.from({ length: LB_SHARDS }, (_, i) => db().get('lb-' + i, { type: 'json' })));
+  const d = { players: {} };
+  for (const x of parts) if (x && x.players) Object.assign(d.players, x.players);
+  return d;
+}
+/* đọc – sửa – ghi có điều kiện (ETag) trên phần chứa người chơi đó; trùng lượt thì chờ ngẫu nhiên rồi thử lại */
+async function lbUpdate(pid, fn) {
+  const key = lbKey(pid);
+  for (let i = 0; i < 14; i++) {
+    const cur = await db().getWithMetadata(key, { type: 'json' });
+    const d = cur && cur.data && cur.data.players ? cur.data : { players: {} };
+    if (fn(d) === false) return d;
+    lbPrune(d);
+    const r = await db().setJSON(key, d, cur ? { onlyIfMatch: cur.etag } : { onlyIfNew: true });
+    if (!r || r.modified !== false) return d;
+    await new Promise(ok => setTimeout(ok, 10 + Math.random() * 40 * (i + 1)));
+  }
+  throw new Error('Bảng xếp hạng đang bận, hãy thử lại sau ít giây.');
+}
+/* phiếu lượt chơi: ký bằng khóa RIÊNG (khác khóa quản trị) để không thể dùng phiếu này giả làm quản trị viên */
+const signRun = x => crypto.createHmac('sha256', 'run|' + SECRET).update(x).digest('base64url');
+const mintRun = o => { const pl = Buffer.from(JSON.stringify(o)).toString('base64url'); return pl + '.' + signRun(pl); };
+const readRun = t => {
+  try {
+    const [pl, sg] = String(t || '').split('.'), want = signRun(pl || '');
+    if (!sg || sg.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sg), Buffer.from(want))) return null;
+    const o = JSON.parse(Buffer.from(pl, 'base64url').toString());
+    return o && o.exp > Date.now() && validPid(o.pid) && Array.isArray(o.ids) && o.a && typeof o.a === 'object' ? o : null;
+  } catch { return null; }
+};
+
 async function handle(req, ctx) {
   const url = new URL(req.url), m = req.method, path = url.pathname;
   if (path.startsWith('/uploads/')) return serveUpload(path);
@@ -228,17 +278,67 @@ async function handle(req, ctx) {
   if (p === '/quiz' && m === 'GET') {            // khách chơi: nhận 3 câu, KHÔNG kèm đáp án
     const lv = +url.searchParams.get('level'); if (!(lv >= 1 && lv <= 6)) return json({ error: 'Cấp không hợp lệ.' }, 400);
     const pool = qMerged(Q_BASE, await load(true)).filter(q => q.enabled && q.level === lv);
-    return json(shuf(pool).slice(0, 3).map(q => ({ id: q.id, text: q.text, image: q.image || '', hint: q.hint || '', options: shuf(q.options) })));
+    const picked = shuf(pool).slice(0, 3), qs = picked.map(q => ({ id: q.id, text: q.text, image: q.image || '', hint: q.hint || '', options: shuf(q.options) })), pid = url.searchParams.get('pid');
+    if (!validPid(pid) || picked.length < 3) return json(qs);   // không có mã người chơi: trả mảng câu hỏi như cũ
+    return json({ run: mintRun({ pid, lv, ids: picked.map(q => q.id), a: {}, exp: Date.now() + LB_RUN_MS }), qs });
   }
   if (p === '/quiz/check' && m === 'POST') {
     const q = qMerged(Q_BASE, await load(true)).find(x => x.id === body.id);
     if (!q) return json({ error: 'Không tìm thấy câu hỏi.' }, 404);
-    const answer = q.options[q.answer]; return json({ correct: body.choice === answer, answer, explain: q.explain || '' });
+    const answer = q.options[q.answer], correct = body.choice === answer, out = { correct, answer, explain: q.explain || '' }, run = readRun(body.run);
+    if (run && run.ids.includes(body.id)) { if (!(body.id in run.a)) run.a[body.id] = correct ? 1 : 0; out.run = mintRun(run); }
+    return json(out);
   }
 
+  if (p === '/player' && m === 'POST') {
+    const id = body.id, name = cleanName(body.name), bad = nameBad(name);
+    if (!validPid(id)) return json({ error: 'Mã người chơi không hợp lệ.' }, 400);
+    if (bad) return json({ error: bad }, 400);
+    const ip = (ctx && ctx.ip) || req.headers.get('x-nf-client-connection-ip') || 'unknown', k = 'rl-pl-' + String(ip).replace(/[^\w.:-]/g, '_'), now = Date.now();
+    let recent = []; try { recent = ((await db().get(k, { type: 'json' })) || []).filter(t => now - t < 3600e3); } catch {}
+    if (recent.length >= 150) return json({ error: 'Thao tác quá nhanh, hãy thử lại sau ít phút.' }, 429);   // nới rộng vì cả lớp thường dùng chung một địa chỉ mạng
+    try { await db().setJSON(k, [...recent, now]); } catch {}
+    await lbUpdate(id, d => {
+      const pl = d.players[id];
+      if (pl) { if (pl.n === name) return false; pl.n = name; return; }
+      d.players[id] = { n: name, b: [0, 0, 0, 0, 0, 0], p: [0, 0, 0, 0, 0, 0], ts: now, c: now };
+    });
+    return json({ ok: true, name });
+  }
+  if (p === '/score' && m === 'POST') {
+    const run = readRun(body.run);
+    if (!run || run.ids.length !== 3 || !run.ids.every(i => i in run.a)) return json({ error: 'Lượt chơi chưa hoàn tất hoặc đã hết hạn.' }, 400);
+    const ok = run.ids.reduce((n, i) => n + (run.a[i] ? 1 : 0), 0), score = ok * 10, pass = ok >= 2 && run.a[run.ids[2]] === 1, li = run.lv - 1;
+    if (!(li >= 0 && li < 6)) return json({ error: 'Cấp không hợp lệ.' }, 400);
+    let found = false;
+    await lbUpdate(run.pid, d => {
+      const pl = d.players[run.pid]; if (!pl) return false;
+      found = true;
+      const before = lbTotal(pl);
+      pl.b = Array.from({ length: 6 }, (_, i) => pl.b && pl.b[i] || 0); pl.p = Array.from({ length: 6 }, (_, i) => pl.p && pl.p[i] || 0);
+      const nb = Math.max(pl.b[li], score), np = pl.p[li] || (pass ? 1 : 0);
+      if (nb === pl.b[li] && np === pl.p[li]) return false;
+      pl.b[li] = nb; pl.p[li] = np;
+      if (lbTotal(pl) > before) pl.ts = Date.now();
+    });
+    if (!found) return json({ error: 'Tên của bạn chưa có trên bảng xếp hạng.' }, 404);
+    const all = lbSorted(await lbAll()).filter(x => x.s > 0), i = all.findIndex(x => x.id === run.pid);
+    return json({ ok: true, rank: i + 1, total: all.length, score: i >= 0 ? all[i].s : 0, cards: i >= 0 ? all[i].k : 0 });
+  }
+  if (p === '/leaderboard' && m === 'GET') {
+    const pid = url.searchParams.get('pid'), all = lbSorted(await lbAll()).filter(x => x.s > 0);
+    const view = x => ({ n: x.n, s: x.s, k: x.k, l: (x.p || []).lastIndexOf(1) + 1 });
+    const mi = validPid(pid) ? all.findIndex(x => x.id === pid) : -1;
+    return json({ top: all.slice(0, 50).map((x, i) => ({ r: i + 1, ...view(x), me: i === mi ? true : undefined })), total: all.length, me: mi >= 0 ? { r: mi + 1, ...view(all[mi]) } : null });
+  }
   if (p === '/geo' && m === 'GET') return json((await db().get('geo', { type: 'json' })) || { g: null });
   /* ---- từ đây trở xuống: chỉ quản trị viên ---- */
   if (!admin) return deny();
+  if (p === '/lb-admin' && m === 'GET') {
+    return json({ players: lbSorted(await lbAll()).map(x => ({ id: x.id, n: x.n, s: x.s, k: x.k, c: x.c || 0 })) });
+  }
+  if (p === '/lb-admin/reset' && m === 'POST') { await Promise.all(Array.from({ length: LB_SHARDS }, (_, i) => db().setJSON('lb-' + i, { players: {} }))); return json({ ok: true }); }
+  if (seg[0] === 'lb-admin' && seg[1] && m === 'DELETE') { await lbUpdate(id, d => { if (!d.players[id]) return false; delete d.players[id]; }); return json({ ok: true }); }
 
   if (p === '/geo' && m === 'PUT') {
     const g = pickGeo(body.g);
@@ -264,6 +364,7 @@ async function handle(req, ctx) {
     if (![s.logo, s.cover, s.fb, ...((s.game && s.game.cards) || []).map(c => c && c.image)].every(urlOk)) return json({ error: 'Đường dẫn ảnh/liên kết không hợp lệ (chỉ nhận https://… hoặc ảnh đã tải lên).' }, 400);
     if (s.googleKey && !/^[\w-]{20,80}$/.test(s.googleKey)) return json({ error: 'Khóa Google Maps không đúng định dạng.' }, 400);
     if (s.coverText !== undefined) s.coverText = s.coverText === 'off' ? 'off' : 'on';
+    if (s.game && s.game.random !== undefined) s.game.random = s.game.random === 'off' ? 'off' : 'on';
     if (s.coverDim !== undefined) s.coverDim = String(Math.min(80, Math.max(0, parseInt(s.coverDim) || 0)));
     delete s.version; st.site = s; await save(st); return json({ ok: true });
   }
